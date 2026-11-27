@@ -11,6 +11,7 @@ package rosmar
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	sgbucket "github.com/couchbase/sg-bucket"
@@ -128,10 +129,8 @@ func TestView(t *testing.T) {
 	assert.True(t, errors.Is(getErr, sgbucket.MissingError{Key: "docname"}))
 }
 
-// TestConcurrentViewsAndDesignDocUpdates queries views from several goroutines while the design doc is being
-// rewritten and deleted.  Every one of these paths touches the collection's cache of compiled map functions --
-// a hit caches, a miss evicts, and a design doc change invalidates -- so this catches unsynchronized access to
-// it. Run with -race.
+// TestConcurrentViewsAndDesignDocUpdates queries views concurrently while the design doc is rewritten and deleted.
+// Run with -race.
 func TestConcurrentViewsAndDesignDocUpdates(t *testing.T) {
 	ctx := t.Context()
 	ensureNoLeakedFeeds(t)
@@ -150,12 +149,15 @@ func TestConcurrentViewsAndDesignDocUpdates(t *testing.T) {
 	}
 	require.NoError(t, putDDoc(mapFns[0]))
 
-	// Half the queriers ask for a view that exists, which caches its compiled map function; the other half ask
-	// for one that doesn't, which evicts any cached copy:
+	// Even queriers cache the compiled map function; odd ones evict it by asking for a missing view.
 	stop := make(chan struct{})
 	var queriers sync.WaitGroup
-	defer queriers.Wait()
-	defer close(stop)
+	stopQueriers := sync.OnceFunc(func() {
+		close(stop)
+		queriers.Wait()
+	})
+	defer stopQueriers()
+	var view1Successes atomic.Int64
 	for i := range 8 {
 		queriers.Go(func() {
 			viewName := ifelse(i%2 == 0, "view1", "missingview")
@@ -165,14 +167,23 @@ func TestConcurrentViewsAndDesignDocUpdates(t *testing.T) {
 					return
 				default:
 				}
-				_, _ = coll.View(ctx, "ddoc", viewName, nil)
+				_, err := coll.View(ctx, "ddoc", viewName, nil)
+				if err == nil {
+					if viewName == "view1" {
+						view1Successes.Add(1)
+					}
+				} else if _, ok := errors.AsType[sgbucket.MissingError](err); !ok {
+					assert.NoError(t, err, "View(%q)", viewName)
+					return
+				}
 			}
 		})
 	}
 
-	// Meanwhile rewrite the design doc, which invalidates that cache, and finally delete it:
 	for i := range 50 {
 		require.NoError(t, putDDoc(mapFns[i%2]))
 	}
 	require.NoError(t, coll.DeleteDDoc(ctx, "ddoc"))
+	stopQueriers()
+	assert.Positive(t, view1Successes.Load(), "no view1 query succeeded")
 }

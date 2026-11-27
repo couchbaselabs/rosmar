@@ -95,7 +95,6 @@ func (c *Collection) PutDDoc(_ context.Context, designDoc string, ddoc *sgbucket
 				return err
 			}
 		}
-		// Remove in-memory view objects for the affected views:
 		c.forgetCachedViews(designDoc)
 		return nil
 	})
