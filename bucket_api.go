@@ -357,13 +357,17 @@ func (bucket *Bucket) expireDocuments(ctx context.Context) (int64, error) {
 	}
 	var count int64
 	for _, name := range names {
-		if coll, err := bucket.getCollection(name.(sgbucket.DataStoreNameImpl)); err != nil {
+		coll, err := bucket.getCollection(name.(sgbucket.DataStoreNameImpl))
+		if _, ok := errors.AsType[sgbucket.MissingError](err); ok {
+			continue // dropped since it was listed
+		} else if err != nil {
 			return 0, err
-		} else if n, err := coll.expireDocuments(ctx); err != nil {
-			return 0, err
-		} else {
-			count += n
 		}
+		n, err := coll.expireDocuments(ctx)
+		if err != nil {
+			return 0, err
+		}
+		count += n
 	}
 	return count, nil
 }

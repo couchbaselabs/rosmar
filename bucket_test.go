@@ -9,6 +9,7 @@
 package rosmar
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -845,4 +846,45 @@ func TestFeedOnDroppedCollectionFails(t *testing.T) {
 	_, err = coll2.startDCPFeed(ctx, args, func(sgbucket.FeedEvent) bool { return true }, nil)
 	require.ErrorAs(t, err, &sgbucket.MissingError{}, "feed was registered on a dropped collection")
 	require.ErrorIs(t, err, ErrCollectionDropped)
+}
+
+// TestDropDataStoreDuringExpiration drops a collection after expiration lists it, but before it is looked up.
+func TestDropDataStoreDuringExpiration(t *testing.T) {
+	ctx := t.Context()
+	bucket := makeTestBucket(t)
+	// Expiration runs only when this test calls it:
+	bucket.expManager.expirationFunc = func(context.Context) {}
+
+	droppedName, keptName := dsName("scope1", "dropped"), dsName("scope1", "kept")
+	require.NoError(t, bucket.CreateDataStore(ctx, droppedName))
+	kept, err := bucket.NamedDataStore(ctx, keptName)
+	require.NoError(t, err)
+	requireAddRaw(t, kept, "doc1", Exp(time.Now().Add(-time.Second).Unix()), []byte("v1"))
+
+	// The registered copy runs expiration, and has not opened either collection:
+	cluster.lock.Lock()
+	registered := cluster.buckets[bucket.GetName()]
+	cluster.lock.Unlock()
+
+	previousLevel, previousCallback := GetLogLevel(), LoggingCallback
+	t.Cleanup(func() {
+		SetLogLevel(previousLevel)
+		LoggingCallback = previousCallback
+	})
+	dropped := false
+	LoggingCallback = func(_ LogLevel, format string, _ ...any) {
+		// The exit trace of ListDataStores is the only hook between the listing and the lookup.
+		if !dropped && strings.HasPrefix(format, "\trosmar.ListDataStores -->") {
+			dropped = true
+			assert.NoError(t, bucket.DropDataStore(ctx, droppedName))
+		}
+	}
+	SetLogLevel(LevelTrace)
+
+	require.NotPanics(t, func() { registered.doExpiration(ctx) })
+	require.True(t, dropped, "the collection was not dropped during expiration")
+
+	exists, err := kept.Exists(ctx, "doc1")
+	require.NoError(t, err)
+	require.False(t, exists, "expiration skipped the remaining collection")
 }
