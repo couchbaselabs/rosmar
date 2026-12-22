@@ -10,6 +10,8 @@ package rosmar
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	sgbucket "github.com/couchbase/sg-bucket"
@@ -125,4 +127,63 @@ func TestView(t *testing.T) {
 	assert.NoError(t, coll.DeleteDDoc(ctx, "docname"), "DeleteDDoc")
 	_, getErr := coll.GetDDoc(ctx, "docname")
 	assert.True(t, errors.Is(getErr, sgbucket.MissingError{Key: "docname"}))
+}
+
+// TestConcurrentViewsAndDesignDocUpdates queries views concurrently while the design doc is rewritten and deleted.
+// Run with -race.
+func TestConcurrentViewsAndDesignDocUpdates(t *testing.T) {
+	ctx := t.Context()
+	ensureNoLeakedFeeds(t)
+	coll := makeTestBucket(t).DefaultDataStore(ctx).(*Collection)
+	require.NoError(t, setJSON(ctx, coll, "doc1", `{"key": "k1", "value": "v1"}`))
+
+	mapFns := []string{
+		`function(doc){if (doc.key) emit(doc.key,doc.value)}`,
+		`function(doc){if (doc.key) emit(doc.key,null)}`,
+	}
+	putDDoc := func(mapFn string) error {
+		return coll.PutDDoc(ctx, "ddoc", &sgbucket.DesignDoc{
+			Language: "javascript",
+			Views:    sgbucket.ViewMap{"view1": sgbucket.ViewDef{Map: mapFn}},
+		})
+	}
+	require.NoError(t, putDDoc(mapFns[0]))
+
+	// Even queriers cache the compiled map function; odd ones evict it by asking for a missing view.
+	stop := make(chan struct{})
+	var queriers sync.WaitGroup
+	stopQueriers := sync.OnceFunc(func() {
+		close(stop)
+		queriers.Wait()
+	})
+	defer stopQueriers()
+	var view1Successes atomic.Int64
+	for i := range 8 {
+		queriers.Go(func() {
+			viewName := ifelse(i%2 == 0, "view1", "missingview")
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, err := coll.View(ctx, "ddoc", viewName, nil)
+				if err == nil {
+					if viewName == "view1" {
+						view1Successes.Add(1)
+					}
+				} else if _, ok := errors.AsType[sgbucket.MissingError](err); !ok {
+					assert.NoError(t, err, "View(%q)", viewName)
+					return
+				}
+			}
+		})
+	}
+
+	for i := range 50 {
+		require.NoError(t, putDDoc(mapFns[i%2]))
+	}
+	require.NoError(t, coll.DeleteDDoc(ctx, "ddoc"))
+	stopQueriers()
+	assert.Positive(t, view1Successes.Load(), "no view1 query succeeded")
 }
