@@ -368,6 +368,102 @@ func TestGetPersistentMultiCollectionBucket(t *testing.T) {
 	require.NoError(t, postDeleteHuddle.CloseAndDelete(ctx))
 }
 
+func requireDefaultCollectionDropped(t *testing.T, bucket *Bucket) {
+	ctx := t.Context()
+
+	requireNotListed := func() {
+		names, err := bucket.ListDataStores(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, names, defaultDataStoreName)
+	}
+	requireNotListed()
+
+	c := bucket.DefaultDataStore(ctx)
+	require.NotNil(t, c)
+	require.Equal(t, uint32(0), c.GetCollectionID())
+
+	_, _, err := c.GetRaw(ctx, "doc1")
+	require.ErrorAs(t, err, &sgbucket.MissingError{})
+	exists, err := c.Exists(ctx, "doc1")
+	require.NoError(t, err)
+	require.False(t, exists)
+	_, err = c.AddRaw(ctx, "doc2", 0, []byte("value"))
+	require.Error(t, err)
+
+	_, err = bucket.NamedDataStore(ctx, defaultDataStoreName)
+	require.Error(t, err)
+	require.Error(t, bucket.CreateDataStore(ctx, defaultDataStoreName))
+	require.ErrorAs(t, bucket.StartDCPFeed(ctx, sgbucket.FeedArguments{}, nil, nil), &sgbucket.MissingError{})
+
+	// None of the calls above can bring it back:
+	requireNotListed()
+}
+
+func TestDropDefaultDataStore(t *testing.T) {
+	testCases := []struct {
+		name     string
+		inMemory bool
+	}{
+		{name: "in memory", inMemory: true},
+		{name: "persistent", inMemory: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ensureNoLeakedFeeds(t)
+			logToTest(t)
+
+			url := InMemoryURL
+			if !tc.inMemory {
+				url = uriFromPath(testBucketPath(t))
+			}
+			const bucketName = "dropdefault"
+			bucket, err := OpenBucket(url, bucketName, CreateNew)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, bucket.CloseAndDelete(ctx)) })
+
+			staleHandle := bucket.DefaultDataStore(ctx)
+			requireAddRaw(t, staleHandle, "doc1", 0, []byte("default"))
+			named, err := bucket.NamedDataStore(ctx, dsName("scope1", "collection1"))
+			require.NoError(t, err)
+			requireAddRaw(t, named, "doc1", 0, []byte("named"))
+
+			require.NoError(t, bucket.DropDataStore(ctx, defaultDataStoreName))
+			requireDefaultCollectionDropped(t, bucket)
+
+			_, _, err = staleHandle.GetRaw(ctx, "doc1")
+			require.ErrorAs(t, err, &sgbucket.MissingError{})
+			_, err = staleHandle.AddRaw(ctx, "doc2", 0, []byte("value"))
+			require.Error(t, err)
+
+			// Closing the only copy of a persistent bucket closes its database, so this reads it from disk:
+			bucket.Close(ctx)
+			bucket, err = OpenBucket(url, bucketName, CreateOrOpen)
+			require.NoError(t, err)
+			requireDefaultCollectionDropped(t, bucket)
+
+			named, err = bucket.NamedDataStore(ctx, dsName("scope1", "collection1"))
+			require.NoError(t, err)
+			value, _, err := named.GetRaw(ctx, "doc1")
+			require.NoError(t, err)
+			require.Equal(t, "named", string(value))
+		})
+	}
+}
+
+func TestDropDefaultDataStoreSeenByOtherCopy(t *testing.T) {
+	ctx := t.Context()
+	ensureNoLeakedFeeds(t)
+	bucket := makeTestBucket(t)
+	other, err := OpenBucket(bucket.url, bucket.GetName(), ReOpenExisting)
+	require.NoError(t, err)
+	t.Cleanup(func() { other.Close(ctx) })
+	requireAddRaw(t, other.DefaultDataStore(ctx), "doc1", 0, []byte("value"))
+
+	require.NoError(t, bucket.DropDataStore(ctx, defaultDataStoreName))
+	requireDefaultCollectionDropped(t, other)
+}
+
 func TestExpiration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()

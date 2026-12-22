@@ -129,6 +129,9 @@ var defaultDataStoreName = sgbucket.DataStoreNameImpl{
 	Collection: sgbucket.DefaultCollection,
 }
 
+// Row id of the default collection: the schema creates it first, and ids are never reused.
+const defaultCollectionID CollectionID = 1
+
 var mobileSystemDataStoreName = sgbucket.DataStoreNameImpl{
 	Scope:      sgbucket.MobileSystemScope,
 	Collection: sgbucket.MobileSystemCollection,
@@ -138,10 +141,14 @@ func validateName(name sgbucket.DataStoreName) (sgbucket.DataStoreNameImpl, erro
 	return sgbucket.NewValidDataStoreName(name.ScopeName(), name.CollectionName())
 }
 
+// DefaultDataStore returns the default collection. If it was dropped, the result is a handle on the missing
+// collection, as with Couchbase Server: reads find no documents and writes return an error.
 func (bucket *Bucket) DefaultDataStore(_ context.Context) sgbucket.DataStore {
 	traceEnter("DefaultDataStore", "%s", bucket)
-	collection, err := bucket.getOrCreateCollection(defaultDataStoreName, true)
-	if err != nil {
+	collection, err := bucket.getCollection(defaultDataStoreName)
+	if _, ok := errors.AsType[sgbucket.MissingError](err); ok {
+		return newCollection(bucket, defaultDataStoreName, defaultCollectionID)
+	} else if err != nil {
 		warn("DefaultDataStore() ->  %v", err)
 		return nil
 	}
@@ -185,6 +192,7 @@ func (bucket *Bucket) CreateDataStore(_ context.Context, name sgbucket.DataStore
 	return err
 }
 
+// DropDataStore deletes a collection and its documents. Dropping the default collection is permanent.
 func (bucket *Bucket) DropDataStore(_ context.Context, name sgbucket.DataStoreName) error {
 	traceEnter("DropDataStore", "%s.%s", bucket, name)
 	sc, err := validateName(name)
@@ -235,6 +243,9 @@ func (bucket *Bucket) createCollection(name sgbucket.DataStoreNameImpl) (*Collec
 
 // caller must hold bucket mutex
 func (bucket *Bucket) _createCollection(name sgbucket.DataStoreNameImpl) (*Collection, error) {
+	if name.IsDefault() {
+		return nil, errors.New("default collection cannot be created")
+	}
 	result, err := bucket._db().Exec(`INSERT INTO collections (scope, name) VALUES (?, ?)`, name.Scope, name.Collection)
 	if err != nil {
 		return nil, err
@@ -256,6 +267,7 @@ func (bucket *Bucket) getCollection(name sgbucket.DataStoreNameImpl) (*Collectio
 	return bucket.getOrCreateCollection(name, false)
 }
 
+// getOrCreateCollection returns a MissingError if the collection doesn't exist and orCreate is false.
 func (bucket *Bucket) getOrCreateCollection(name sgbucket.DataStoreNameImpl, orCreate bool) (*Collection, error) {
 	bucket.mutex.Lock()
 	defer bucket.mutex.Unlock()
@@ -313,10 +325,6 @@ func (bucket *Bucket) getCollectionByID(id CollectionID) (*Collection, error) {
 */
 
 func (bucket *Bucket) dropCollection(name sgbucket.DataStoreNameImpl) error {
-	if name.IsDefault() {
-		return errors.New("default collection cannot be dropped")
-	}
-
 	bucket.mutex.Lock()
 	defer bucket.mutex.Unlock()
 
