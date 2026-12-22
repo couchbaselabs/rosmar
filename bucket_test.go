@@ -888,3 +888,46 @@ func TestDropDataStoreDuringExpiration(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, exists, "expiration skipped the remaining collection")
 }
+
+// TestFailedDropKeepsFeeds verifies that a drop on a closed copy leaves another copy's feed running.
+func TestFailedDropKeepsFeeds(t *testing.T) {
+	ctx := t.Context()
+	ensureNoLeakedFeeds(t)
+	bucket := makeTestBucket(t)
+	name := dsName("scope1", "collection1")
+	coll, err := bucket.NamedDataStore(ctx, name)
+	require.NoError(t, err)
+
+	closedCopy, err := OpenBucket(bucket.url, bucket.GetName(), ReOpenExisting)
+	require.NoError(t, err)
+	_, err = closedCopy.NamedDataStore(ctx, name)
+	require.NoError(t, err)
+	closedCopy.Close(ctx)
+
+	events := make(chan sgbucket.FeedEvent, 10)
+	args := sgbucket.FeedArguments{
+		Backfill:   sgbucket.FeedNoBackfill,
+		Scopes:     map[string][]string{"scope1": {"collection1"}},
+		Terminator: make(chan bool),
+		DoneChan:   make(chan struct{}),
+	}
+	require.NoError(t, bucket.StartDCPFeed(ctx, args, func(event sgbucket.FeedEvent) bool {
+		events <- event
+		return true
+	}, nil))
+	t.Cleanup(func() {
+		close(args.Terminator)
+		<-args.DoneChan
+	})
+
+	require.ErrorIs(t, closedCopy.DropDataStore(ctx, name), ErrBucketClosed)
+	requireAddRaw(t, coll, "doc1", 0, []byte("value"))
+	select {
+	case event := <-events:
+		require.Equal(t, "doc1", string(event.Key))
+	case <-args.DoneChan:
+		require.FailNow(t, "failed drop stopped the feed")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "feed did not receive the mutation")
+	}
+}
